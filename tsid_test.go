@@ -1,85 +1,66 @@
 package tsid
 
 import (
+	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"maps"
 	"mime"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
 )
 
 func TestUnmarshalCaddyfile(t *testing.T) {
 	cases := map[string]struct {
-		input           string
-		wantAcceptCaps  []tailcfg.PeerCapability
-		wantRequireCaps []tailcfg.PeerCapability
-		wantErr         bool
+		input       string
+		wantAccept  []tailcfg.PeerCapability
+		wantRequire []tailcfg.PeerCapability
+		wantErr     bool
 	}{
 		"empty": {
 			input: "tsid",
 		},
-		"single line": {
-			input: "tsid {\n\taccept_app_capabilities example.com/cap/foo example.com/cap/bar\n}",
-			wantAcceptCaps: []tailcfg.PeerCapability{
-				"example.com/cap/foo",
-				"example.com/cap/bar",
-			},
-		},
-		"repeated lines": {
+		"capabilities": {
 			input: `tsid {
-				accept_app_capabilities example.com/cap/foo
-				accept_app_capabilities example.org/cap/bar/baz
-			}`,
-			wantAcceptCaps: []tailcfg.PeerCapability{
-				"example.com/cap/foo",
-				"example.org/cap/bar/baz",
-			},
-		},
-		"required capabilities": {
-			input: `tsid {
+				accept_app_capabilities example.com/cap/foo example.com/cap/bar
+				accept_app_capabilities bücher.de/cap/rolle
 				require_app_capabilities example.com/cap/foo
 				require_app_capabilities example.org/cap/bar/baz
 			}`,
-			wantRequireCaps: []tailcfg.PeerCapability{
+			wantAccept: []tailcfg.PeerCapability{
+				"example.com/cap/foo",
+				"example.com/cap/bar",
+				"bücher.de/cap/rolle",
+			},
+			wantRequire: []tailcfg.PeerCapability{
 				"example.com/cap/foo",
 				"example.org/cap/bar/baz",
 			},
 		},
-		"accepted and required capabilities": {
-			input: `tsid {
-				accept_app_capabilities example.com/cap/forward
-				require_app_capabilities example.com/cap/allow
-			}`,
-			wantAcceptCaps: []tailcfg.PeerCapability{
-				"example.com/cap/forward",
-			},
-			wantRequireCaps: []tailcfg.PeerCapability{
-				"example.com/cap/allow",
-			},
-		},
-		"directive args rejected": {
+		"directive args": {
 			input:   "tsid unexpected",
 			wantErr: true,
 		},
-		"unknown subdirective rejected": {
+		"unknown subdirective": {
 			input:   "tsid {\n\tunknown example.com/cap/foo\n}",
 			wantErr: true,
 		},
-		"empty accept list rejected": {
+		"empty capability list": {
 			input:   "tsid {\n\taccept_app_capabilities\n}",
 			wantErr: true,
 		},
-		"empty require list rejected": {
-			input:   "tsid {\n\trequire_app_capabilities\n}",
-			wantErr: true,
-		},
-		"invalid accepted capability rejected": {
-			input:   "tsid {\n\taccept_app_capabilities invalid\n}",
-			wantErr: true,
-		},
-		"invalid required capability rejected": {
+		"invalid capability": {
 			input:   "tsid {\n\trequire_app_capabilities invalid\n}",
 			wantErr: true,
 		},
@@ -95,106 +76,162 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 			if tc.wantErr {
 				return
 			}
-			if !slices.Equal(m.AcceptAppCaps, tc.wantAcceptCaps) {
-				t.Fatalf("accept caps = %v, want %v", m.AcceptAppCaps, tc.wantAcceptCaps)
+
+			if !slices.Equal(m.AcceptAppCaps, tc.wantAccept) {
+				t.Errorf("AcceptAppCaps = %v, want %v", m.AcceptAppCaps, tc.wantAccept)
 			}
-			if !slices.Equal(m.RequireAppCaps, tc.wantRequireCaps) {
-				t.Fatalf("require caps = %v, want %v", m.RequireAppCaps, tc.wantRequireCaps)
+			if !slices.Equal(m.RequireAppCaps, tc.wantRequire) {
+				t.Errorf("RequireAppCaps = %v, want %v", m.RequireAppCaps, tc.wantRequire)
 			}
 		})
 	}
 }
 
-func TestAcceptedAppCapabilitiesJSON(t *testing.T) {
-	peerCaps := tailcfg.PeerCapMap{
-		"example.com/cap/foo": {
-			tailcfg.RawMessage(`{"role":"admin"}`),
-			tailcfg.RawMessage(`true`),
-		},
-		"example.com/cap/bar": {
-			tailcfg.RawMessage(`{"role":"viewer"}`),
-		},
-		"bücher.de/cap/rolle": {
-			tailcfg.RawMessage(`{"role":"prüfer"}`),
-		},
-		"example.com/cap/not-accepted": {
-			tailcfg.RawMessage(`{"role":"owner"}`),
-		},
-	}
+type roundTripFunc func(*http.Request) (*http.Response, error)
 
-	got, err := acceptedAppCapabilitiesJSON(peerCaps, []tailcfg.PeerCapability{
-		"example.com/cap/foo",
-		"example.com/cap/missing",
-		"example.com/cap/bar",
-		"bücher.de/cap/rolle",
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestServeHTTP(t *testing.T) {
+	peerJSON, err := json.Marshal(&apitype.WhoIsResponse{
+		UserProfile: &tailcfg.UserProfile{
+			ID:            42,
+			DisplayName:   "Alice",
+			LoginName:     "alice@example.com",
+			ProfilePicURL: "https://example.com/alice.png",
+		},
+		Node: &tailcfg.Node{
+			ID:   7,
+			Name: "laptop.tailnet.ts.net.",
+			Hostinfo: (&tailcfg.Hostinfo{
+				OS:          "linux",
+				OSVersion:   "6.12",
+				DeviceModel: "ThinkPad",
+				Machine:     "x86_64",
+			}).View(),
+		},
+		CapMap: tailcfg.PeerCapMap{
+			"example.com/cap/allow":        nil,
+			"example.com/cap/foo":          {tailcfg.RawMessage(`{"role":"admin"}`)},
+			"bücher.de/cap/rolle":          {tailcfg.RawMessage(`{"role":"prüfer"}`)},
+			"example.com/cap/not-accepted": {tailcfg.RawMessage(`{"role":"owner"}`)},
+		},
 	})
 	if err != nil {
-		t.Fatalf("acceptedAppCapabilitiesJSON() error = %v", err)
+		t.Fatalf("marshal peer: %v", err)
 	}
 
-	decoded, err := new(mime.WordDecoder).DecodeHeader(got)
-	if err != nil {
-		t.Fatalf("decode output: %v", err)
+	wantBaseVars := map[string]any{
+		"tailscale.id":                "userid:42",
+		"tailscale.name":              "Alice",
+		"tailscale.email":             "alice@example.com",
+		"tailscale.profile_pic_url":   "https://example.com/alice.png",
+		"tailscale.node.id":           "nodeid:7",
+		"tailscale.node.name":         "laptop.tailnet.ts.net.",
+		"tailscale.node.os":           "linux",
+		"tailscale.node.os_version":   "6.12",
+		"tailscale.node.device_model": "ThinkPad",
+		"tailscale.node.machine":      "x86_64",
 	}
 
-	var caps map[string][]any
-	if err := json.Unmarshal([]byte(decoded), &caps); err != nil {
-		t.Fatalf("unmarshal output: %v", err)
-	}
-
-	if _, ok := caps["example.com/cap/not-accepted"]; ok {
-		t.Fatalf("unaccepted capability was included: %s", got)
-	}
-	if _, ok := caps["example.com/cap/missing"]; ok {
-		t.Fatalf("missing capability was included: %s", got)
-	}
-	if got, want := len(caps["example.com/cap/foo"]), 2; got != want {
-		t.Fatalf("foo value count = %d, want %d", got, want)
-	}
-	if got, want := caps["example.com/cap/foo"][0].(map[string]any)["role"], "admin"; got != want {
-		t.Fatalf("foo role = %v, want %v", got, want)
-	}
-	if got, want := caps["example.com/cap/foo"][1], true; got != want {
-		t.Fatalf("foo bool = %v, want %v", got, want)
-	}
-	if got, want := caps["example.com/cap/bar"][0].(map[string]any)["role"], "viewer"; got != want {
-		t.Fatalf("bar role = %v, want %v", got, want)
-	}
-	if got, want := caps["bücher.de/cap/rolle"][0].(map[string]any)["role"], "prüfer"; got != want {
-		t.Fatalf("rolle role = %v, want %v", got, want)
-	}
-}
-
-func TestAcceptedAppCapabilitiesJSONEmptyObject(t *testing.T) {
-	got, err := acceptedAppCapabilitiesJSON(tailcfg.PeerCapMap{}, []tailcfg.PeerCapability{
-		"example.com/cap/foo",
-	})
-	if err != nil {
-		t.Fatalf("acceptedAppCapabilitiesJSON() error = %v", err)
-	}
-	if got != "{}" {
-		t.Fatalf("acceptedAppCapabilitiesJSON() = %q, want {}", got)
-	}
-}
-
-func TestMissingAppCapabilities(t *testing.T) {
-	peerCaps := tailcfg.PeerCapMap{
-		"example.com/cap/foo": nil,
-		"example.com/cap/bar": {
-			tailcfg.RawMessage(`{"role":"admin"}`),
+	cases := map[string]struct {
+		remoteAddr  string
+		acceptCaps  []tailcfg.PeerCapability
+		requireCaps []tailcfg.PeerCapability
+		whoisStatus int
+		wantStatus  int
+		wantAppCaps string
+	}{
+		"non-tailscale IP": {
+			remoteAddr: "192.0.2.1:1234",
+			wantStatus: http.StatusForbidden,
+		},
+		"unknown peer": {
+			whoisStatus: http.StatusNotFound,
+			wantStatus:  http.StatusForbidden,
+		},
+		"missing required capability": {
+			requireCaps: []tailcfg.PeerCapability{"example.com/cap/allow", "example.com/cap/missing"},
+			whoisStatus: http.StatusOK,
+			wantStatus:  http.StatusForbidden,
+		},
+		"authorized with accepted capabilities": {
+			acceptCaps:  []tailcfg.PeerCapability{"example.com/cap/foo", "example.com/cap/missing", "bücher.de/cap/rolle"},
+			requireCaps: []tailcfg.PeerCapability{"example.com/cap/allow"},
+			whoisStatus: http.StatusOK,
+			wantAppCaps: `{"bücher.de/cap/rolle":[{"role":"prüfer"}],"example.com/cap/foo":[{"role":"admin"}]}`,
 		},
 	}
-	got := missingAppCapabilities(peerCaps, []tailcfg.PeerCapability{
-		"example.com/cap/foo",
-		"example.com/cap/missing",
-		"example.com/cap/bar",
-		"example.com/cap/also-missing",
-	})
-	want := []tailcfg.PeerCapability{
-		"example.com/cap/missing",
-		"example.com/cap/also-missing",
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("missingAppCapabilities() = %v, want %v", got, want)
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			m := &Middleware{
+				AcceptAppCaps:  tc.acceptCaps,
+				RequireAppCaps: tc.requireCaps,
+				lc: local.Client{
+					OmitAuth: true,
+					Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						if tc.whoisStatus == 0 {
+							t.Fatal("unexpected WhoIs request")
+						}
+						var body []byte
+						if tc.whoisStatus == http.StatusOK {
+							body = peerJSON
+						}
+						return &http.Response{
+							StatusCode: tc.whoisStatus,
+							Body:       io.NopCloser(bytes.NewReader(body)),
+						}, nil
+					}),
+				},
+			}
+
+			vars := map[string]any{}
+			ctx := context.WithValue(t.Context(), caddyhttp.VarsCtxKey, vars)
+			req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+			req.RemoteAddr = cmp.Or(tc.remoteAddr, "100.64.0.1:1234")
+			req.Header.Set("Tailscale-App-Capabilities", "spoofed")
+
+			nextCalled := false
+			next := caddyhttp.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) error {
+				nextCalled = true
+				if got := r.Header.Get("Tailscale-App-Capabilities"); got != "" {
+					t.Errorf("incoming Tailscale-App-Capabilities header = %q, want empty", got)
+				}
+				return nil
+			})
+
+			err := m.ServeHTTP(httptest.NewRecorder(), req, next)
+			if tc.wantStatus != 0 {
+				var handlerErr caddyhttp.HandlerError
+				if !errors.As(err, &handlerErr) || handlerErr.StatusCode != tc.wantStatus {
+					t.Fatalf("ServeHTTP() error = %v, want status %d", err, tc.wantStatus)
+				}
+				if nextCalled {
+					t.Fatal("next handler was called on rejected request")
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("ServeHTTP() error = %v", err)
+			}
+			if !nextCalled {
+				t.Fatal("next handler was not called")
+			}
+
+			rawCaps, _ := vars["tailscale.app_capabilities"].(string)
+			decodedCaps, err := new(mime.WordDecoder).DecodeHeader(rawCaps)
+			if err != nil {
+				t.Fatalf("decode app_capabilities %q: %v", rawCaps, err)
+			}
+			if decodedCaps != tc.wantAppCaps {
+				t.Errorf("decoded app_capabilities = %q, want %q", decodedCaps, tc.wantAppCaps)
+			}
+			delete(vars, "tailscale.app_capabilities")
+
+			if !maps.Equal(vars, wantBaseVars) {
+				t.Errorf("vars = %v, want %v", vars, wantBaseVars)
+			}
+		})
 	}
 }

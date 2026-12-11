@@ -2,9 +2,8 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package tsid is a Caddy plugin that allows access only to
-// requests coming from the Tailscale network and allows to identify
-// users behind these requests by setting some Caddy placeholders.
+// Package tsid is a Caddy plugin that restricts access to Tailscale peers
+// and sets Caddy placeholders for the connecting user, node, and app capabilities.
 package tsid
 
 import (
@@ -12,11 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"mime"
-	"net"
 	"net/http"
 	"net/netip"
 	"regexp"
-	"sync"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -39,15 +36,17 @@ func parseCaddyfileHandler(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler,
 	return m, err
 }
 
-// Middleware is a Caddy HTTP handler that allows requests only from
-// the Tailscale network and sets placeholders based on the Tailscale
-// node information.
+// Middleware restricts requests to Tailscale peers
+// and sets Caddy placeholders from the peer's WhoIs response.
 type Middleware struct {
-	AcceptAppCaps  []tailcfg.PeerCapability `json:"accept_app_capabilities,omitempty"`
+	// AcceptAppCaps lists app capabilities to expose in
+	// {http.vars.tailscale.app_capabilities}.
+	AcceptAppCaps []tailcfg.PeerCapability `json:"accept_app_capabilities,omitempty"`
+
+	// RequireAppCaps lists app capabilities the peer must have.
 	RequireAppCaps []tailcfg.PeerCapability `json:"require_app_capabilities,omitempty"`
 
-	init sync.Once
-	lc   *local.Client
+	lc local.Client
 }
 
 // CaddyModule returns the Caddy module information.
@@ -58,7 +57,10 @@ func (*Middleware) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-// UnmarshalCaddyfile implements the [caddyfile.Unmarshaler] interface.
+// An application capability name has the form {domain}/{name}.
+var validAppCap = regexp.MustCompile(`^([\pL\pN-]+\.)+[\pL\pN-]+/[\pL\pN-/]+$`)
+
+// UnmarshalCaddyfile implements [caddyfile.Unmarshaler].
 func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	for d.Next() {
 		if d.NextArg() {
@@ -66,21 +68,26 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		}
 
 		for nesting := d.Nesting(); d.NextBlock(nesting); {
+			var dst *[]tailcfg.PeerCapability
 			switch d.Val() {
 			case "accept_app_capabilities":
-				caps, err := appCapabilityArgs(d)
-				if err != nil {
-					return err
-				}
-				m.AcceptAppCaps = append(m.AcceptAppCaps, caps...)
+				dst = &m.AcceptAppCaps
 			case "require_app_capabilities":
-				caps, err := appCapabilityArgs(d)
-				if err != nil {
-					return err
-				}
-				m.RequireAppCaps = append(m.RequireAppCaps, caps...)
+				dst = &m.RequireAppCaps
 			default:
 				return d.Errf("unrecognized subdirective %q", d.Val())
+			}
+
+			args := d.RemainingArgs()
+			if len(args) == 0 {
+				return d.ArgErr()
+			}
+
+			for _, arg := range args {
+				if !validAppCap.MatchString(arg) {
+					return d.Errf("%q does not match the form {domain}/{name}, where domain must be a fully qualified domain name", arg)
+				}
+				*dst = append(*dst, tailcfg.PeerCapability(arg))
 			}
 		}
 	}
@@ -88,121 +95,66 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	return nil
 }
 
-func appCapabilityArgs(d *caddyfile.Dispenser) ([]tailcfg.PeerCapability, error) {
-	args := d.RemainingArgs()
-	if len(args) == 0 {
-		return nil, d.ArgErr()
-	}
-
-	caps := make([]tailcfg.PeerCapability, 0, len(args))
-	for _, arg := range args {
-		if !validAppCap.MatchString(arg) {
-			return nil, d.Errf("%q does not match the form {domain}/{name}, where domain must be a fully qualified domain name", arg)
-		}
-		caps = append(caps, tailcfg.PeerCapability(arg))
-	}
-	return caps, nil
-}
-
-func (m *Middleware) localClient() *local.Client {
-	m.init.Do(func() {
-		m.lc = new(local.Client)
-	})
-	return m.lc
-}
-
-var (
-	errNotTailscaleIP               = errors.New("not a Tailscale IP")
-	errNotAuthorized                = errors.New("not authorized")
-	errMissingRequiredAppCapability = errors.New("missing required Tailscale app capability")
-)
-
-const appCapabilitiesHeaderName = "Tailscale-App-Capabilities"
-
-// An application capability name has the form {domain}/{name}.
-var validAppCap = regexp.MustCompile(`^([\pL\pN-]+\.)+[\pL\pN-]+/[\pL\pN-/]+$`)
-
-// ServeHTTP implements the [caddyhttp.MiddlewareHandler] interface.
+// ServeHTTP implements [caddyhttp.MiddlewareHandler].
 func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	r.Header.Del(appCapabilitiesHeaderName)
+	r.Header.Del("Tailscale-App-Capabilities")
 
-	ipStr, _, err := net.SplitHostPort(r.RemoteAddr)
+	addr, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
-
-	ip, err := netip.ParseAddr(ipStr)
-	if err != nil {
-		return caddyhttp.Error(http.StatusInternalServerError, err)
+	if !tsaddr.IsTailscaleIP(addr.Addr()) {
+		return caddyhttp.Error(http.StatusForbidden, errors.New("not a Tailscale IP"))
 	}
 
-	if !tsaddr.IsTailscaleIP(ip) {
-		return caddyhttp.Error(http.StatusForbidden, errNotTailscaleIP)
-	}
+	ctx := r.Context()
 
-	whois, err := m.localClient().WhoIs(r.Context(), r.RemoteAddr)
+	whois, err := m.lc.WhoIs(ctx, r.RemoteAddr)
 	if err != nil {
 		if errors.Is(err, local.ErrPeerNotFound) {
-			return caddyhttp.Error(http.StatusForbidden, errNotAuthorized)
+			return caddyhttp.Error(http.StatusForbidden, errors.New("not authorized"))
 		}
 		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
 
-	if missing := missingAppCapabilities(whois.CapMap, m.RequireAppCaps); len(missing) > 0 {
-		return caddyhttp.Error(http.StatusForbidden, fmt.Errorf("%w: %s", errMissingRequiredAppCapability, missing[0]))
+	for _, cap := range m.RequireAppCaps {
+		if !whois.CapMap.HasCapability(cap) {
+			return caddyhttp.Error(http.StatusForbidden, fmt.Errorf("missing required Tailscale app capability: %s", cap))
+		}
 	}
 
 	// User information.
-	caddyhttp.SetVar(r.Context(), "tailscale.id", whois.UserProfile.ID.String())
-	caddyhttp.SetVar(r.Context(), "tailscale.name", whois.UserProfile.DisplayName)
-	caddyhttp.SetVar(r.Context(), "tailscale.email", whois.UserProfile.LoginName)
-	caddyhttp.SetVar(r.Context(), "tailscale.profile_pic_url", whois.UserProfile.ProfilePicURL)
+	caddyhttp.SetVar(ctx, "tailscale.id", whois.UserProfile.ID.String())
+	caddyhttp.SetVar(ctx, "tailscale.name", whois.UserProfile.DisplayName)
+	caddyhttp.SetVar(ctx, "tailscale.email", whois.UserProfile.LoginName)
+	caddyhttp.SetVar(ctx, "tailscale.profile_pic_url", whois.UserProfile.ProfilePicURL)
 
 	// Node information.
-	caddyhttp.SetVar(r.Context(), "tailscale.node.id", whois.Node.ID.String())
-	caddyhttp.SetVar(r.Context(), "tailscale.node.name", whois.Node.Name)
-	caddyhttp.SetVar(r.Context(), "tailscale.node.os", whois.Node.Hostinfo.OS())
-	caddyhttp.SetVar(r.Context(), "tailscale.node.os_version", whois.Node.Hostinfo.OSVersion())
-	caddyhttp.SetVar(r.Context(), "tailscale.node.device_model", whois.Node.Hostinfo.DeviceModel())
-	caddyhttp.SetVar(r.Context(), "tailscale.node.machine", whois.Node.Hostinfo.Machine())
+	caddyhttp.SetVar(ctx, "tailscale.node.id", whois.Node.ID.String())
+	caddyhttp.SetVar(ctx, "tailscale.node.name", whois.Node.Name)
+	caddyhttp.SetVar(ctx, "tailscale.node.os", whois.Node.Hostinfo.OS())
+	caddyhttp.SetVar(ctx, "tailscale.node.os_version", whois.Node.Hostinfo.OSVersion())
+	caddyhttp.SetVar(ctx, "tailscale.node.device_model", whois.Node.Hostinfo.DeviceModel())
+	caddyhttp.SetVar(ctx, "tailscale.node.machine", whois.Node.Hostinfo.Machine())
 
 	if len(m.AcceptAppCaps) > 0 {
-		appCaps, err := acceptedAppCapabilitiesJSON(whois.CapMap, m.AcceptAppCaps)
+		caps := make(tailcfg.PeerCapMap, len(m.AcceptAppCaps))
+		for _, cap := range m.AcceptAppCaps {
+			if whois.CapMap.HasCapability(cap) {
+				caps[cap] = whois.CapMap[cap]
+			}
+		}
+
+		b, err := json.Marshal(caps)
 		if err != nil {
 			return caddyhttp.Error(http.StatusInternalServerError, err)
 		}
-		caddyhttp.SetVar(r.Context(), "tailscale.app_capabilities", appCaps)
+		caddyhttp.SetVar(ctx, "tailscale.app_capabilities", mime.QEncoding.Encode("utf-8", string(b)))
 	}
 
 	return next.ServeHTTP(w, r)
 }
 
-func acceptedAppCapabilitiesJSON(peerCaps tailcfg.PeerCapMap, acceptCaps []tailcfg.PeerCapability) (string, error) {
-	filtered := make(tailcfg.PeerCapMap, len(acceptCaps))
-	for _, cap := range acceptCaps {
-		if peerCaps.HasCapability(cap) {
-			filtered[cap] = peerCaps[cap]
-		}
-	}
-
-	b, err := json.Marshal(filtered)
-	if err != nil {
-		return "", err
-	}
-	return mime.QEncoding.Encode("utf-8", string(b)), nil
-}
-
-func missingAppCapabilities(peerCaps tailcfg.PeerCapMap, requireCaps []tailcfg.PeerCapability) []tailcfg.PeerCapability {
-	var missing []tailcfg.PeerCapability
-	for _, cap := range requireCaps {
-		if !peerCaps.HasCapability(cap) {
-			missing = append(missing, cap)
-		}
-	}
-	return missing
-}
-
-// Interface guards.
 var (
 	_ caddyhttp.MiddlewareHandler = (*Middleware)(nil)
 	_ caddyfile.Unmarshaler       = (*Middleware)(nil)
